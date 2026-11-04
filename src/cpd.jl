@@ -92,7 +92,7 @@ getindex(M::CPD{T,N}, I::CartesianIndex{N}) where {T,N} = getindex(M, Tuple(I)..
 Base.AbstractArray(A::CPD) = Array(A)
 Base.Array(A::CPD{T}) where {T} = copy!(Array{T}(undef, size(A)), A)
 
-function Base.copy!(dst::Array, src::CPD; buffers = create_copy_buffers(dst, src))
+function Base.copy!(dst::Array, src::CPD; buffers = create_copy_buffers(src))
     # Make sure axes match and extract dims
     axes(dst) == axes(src) ||
         throw(ArgumentError("destination array must have the same axes as the source CPD"))
