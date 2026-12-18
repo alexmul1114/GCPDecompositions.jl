@@ -313,7 +313,56 @@ function symgcp_symmetric_grad_multithread!(
 	    rmul!(GU_λ[cell], Diagonal(M.λ))
         GU_λ[cell] .+= mapslices(x -> 4γ * (norm(x)^2 - 1) * x, M.U[cell]; dims=1)
 	end
-	
+
+    return GU_λ
+end
+
+# Computes the SymGCP gradient without exploiting symmetry, but using the same scalar-loop
+# TTV kernels as symgcp_symmetric_grad!, which can be done by setting S=(1,2,...,N).
+# If sym_data=true, only one TTV per cell is computed.
+# X should be SymArray with S=(1,2,...,N).
+function symgcp_nonsym_ttv_grad!(
+	GU_λ::NTuple{V, AbstractArray},
+	M::SymCPD{TM,N,K},
+	X::SymArray{TX,N,L},
+	loss,
+    γ;
+	sym_data=false,
+    buffers = create_symgcp_nonsym_ttv_grad_buffers(X, M),
+) where {V,TM,TX,N,K,L}
+
+    R = ncomps(M)
+    S_nonsym = ntuple(identity, Val(N))  # S_nonsym = (1,2,...,N)
+    M_nonsym = SymCPD(M.λ, ntuple(n -> M.U[M.S[n]], Val(N)), S_nonsym)
+
+	# Fill full derivative tensor (vectorized)
+	fill_reduced_Y_vec!(buffers.Y.vals, X, M_nonsym, loss, Val(N), Val(R))
+
+	# Weights gradient
+	fill!(GU_λ[K+1], zero(TM))
+    columnwise_ttv_all_modes!(GU_λ[K+1], buffers.Y, M_nonsym.U, buffers.coefs, Val(S_nonsym), Val(N), Val(R))
+
+	# Factor matrix gradients
+	for cell in 1:K
+		fill!(GU_λ[cell], zero(TM))
+	end
+	for n in 1:N
+		cell = M.S[n]
+		if sym_data && n != findfirst(==(cell), M.S)
+			continue
+		end
+		GU_T = zeros(TM, R, size(X, n))
+	    columnwise_ttv_all_modes_except_one!(GU_T, buffers.Y, M_nonsym.U, buffers.coefs, Val(S_nonsym), Val(n), Val(N), Val(R))
+		GU_λ[cell] .+= permutedims(GU_T)
+	end
+	for cell in 1:K
+		if sym_data
+			rmul!(GU_λ[cell], count(==(cell), M.S))
+		end
+	    rmul!(GU_λ[cell], Diagonal(M.λ))
+        GU_λ[cell] .+= mapslices(x -> 4γ * (norm(x)^2 - 1) * x, M.U[cell]; dims=1)
+	end
+
     return GU_λ
 end
 
@@ -337,6 +386,17 @@ function create_symgcp_sym_grad_buffers(
     # Allocate buffers
     return (;
         Y = SymArray(similar(M.U[1], _packed_length(M.S, sizes)), M.S, sizes)
+    )
+end
+
+function create_symgcp_nonsym_ttv_grad_buffers(
+    X::AbstractArray{TX,N},
+    M::SymCPD{TM,N,K}
+) where {TX,N,TM,K}
+    # Allocate buffers (full derivative tensor stored as a SymArray with no symmetry)
+    return (;
+        Y = SymArray(similar(M.U[1], length(X)), ntuple(identity, Val(N)), size(X)),
+        coefs = ones(TM, length(X))
     )
 end
 
