@@ -54,37 +54,50 @@ end
 
 Forms reduced vectorization of derivative tensor Y with only structually unique entries.
 The data `X` is read in its packed order, which matches the order of `Y_vec`.
-Computes partial products at loop level 2 for efficiency. May be able to get further improvements
-    by saving partial products at all loop levels 2 through N.
+Computes and saves partial products at every loop level from 2 through N.
 """
 @generated function fill_reduced_Y_vec!(Y_vec::AbstractVector, X::SymArray{TX,N,K}, M::SymCPD, loss, ::Val{N}, ::Val{R}) where {TX,N,K,R}
-    set_partial_m = map(1:R) do j
-        terms = [:(M.U[M.S[$k]][$(Symbol("i_$(k)")), $j]) for k in 2:N]
-        :(partial_prod[$j] = M.λ[$j] * *( $(terms...) ))
+    # Define functions for different symbols in expressions
+    Iv(d) = Symbol(:i_, d); Partial_Prod(d) = Symbol(:partial_prod_, d)
+
+    pre_exprs = [Any[] for _ in 1:N]
+
+    # Add pre-expression at each level for partial products. Include the weights
+    # in partial_prod_N so partial_prod_2 contains λ .* U_2 .* ... .* U_N.
+    for d in 2:N
+        factor = :(M.U[M.S[$d]][$(Iv(d)), col])
+        push!(pre_exprs[d], :(for col in 1:$R
+            $(Partial_Prod(d))[col] = $(d == N ? :(M.λ[col] * $factor) :
+                              :($factor * $(Partial_Prod(d+1))[col]))
+        end))
     end
-    pre_body = Expr(:block, set_partial_m...)
+
+    chain(exprs) = Expr(:->, :d, Expr(:block, foldr((k, rest) -> isempty(exprs[k]) ? rest :
+                 Expr(:if, :(d == $k), Expr(:block, exprs[k]...), rest),
+                 1:N; init = :nothing)))
+    pre = chain(pre_exprs)
+
+    alloc = Expr(:block, (:($(Partial_Prod(d)) = zeros(MVector{$R, T})) for d in 2:N)...)
 
     quote
         _check_sym_data(X, M)
         S = M.S
         T = eltype(M.U[1])
-        partial_prod = zeros(MVector{$R, T})
-        # mode1_factors = M.U[S[1]]
         mode1_factors = permutedims(M.U[S[1]])
+        $alloc
         X_vals = X.vals
         vec_idx = 1
         @inbounds @nloops(
             $N,
             i,
             k -> (k == $N ? 1 : S[k] == S[k+1] ? i_{k+1} : 1):size(M.U[S[k]], 1),
-            d -> d == 2 ? $pre_body : nothing,
+            $pre,
             begin
                 x = X_vals[vec_idx]
                 m = zero(T)
                 for col in 1:$R
-                    # m = muladd(mode1_factors[i_1, col], partial_prod[col], m)
-                    m = muladd(mode1_factors[col, i_1], partial_prod[col], m)
-                end 
+                    m = muladd(mode1_factors[col, i_1], partial_prod_2[col], m)
+                end
                 Y_vec[vec_idx] = ismissing(x) ? zero(nonmissingtype(eltype(X))) : GCPDecompositions.GCPLosses.deriv(loss, x, m)
                 vec_idx += 1
             end
