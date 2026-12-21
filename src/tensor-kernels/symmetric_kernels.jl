@@ -546,102 +546,77 @@ end
     ::Val{S}, ::Val{c}, ::Val{N}, ::Val{R}
 ) where {TY,N,K,TU,TC,S,c,R}
 
-    num_modes_cell = count(==(c), S)
-    mode = findfirst(==(c), S)
-    last_mode_cell = mode + num_modes_cell - 1
-    acc_modes = [j + mode - 1 for j in 1:num_modes_cell if j + mode - 1 >= 2]
+    n_k = count(==(c), S)  # number of modes in cell
+    p_k = findfirst(==(c), S)  # first mode in cell
+    last_mode_cell = p_k + n_k - 1
+    acc_modes = [j + p_k - 1 for j in 1:n_k if j + p_k - 1 >= 2]  # All modes in cell except mode 1, if it is included
 
     need_pref = last_mode_cell >= 3  # Flag whether we can save multiplies by computing prefix products
-    x_needed  = sort!(unique!([collect(2:last_mode_cell-1); collect(mode+1:N)])) # Included U in prefix/suffix products, excluding mode 1
-    peel = (mode == 1 && num_modes_cell >= 2)  # Flag whether to peel first i_1 iteration
-    
+    x_needed  = sort!(unique!([collect(2:last_mode_cell-1); collect(p_k+1:N)]))  # Included U in prefix/suffix products, excluding mode 1
+
     # Define functions for different symbols in expressions
-    Iv(d)=Symbol(:i_,d);  Pv(d)=Symbol(:p_,d);   Av(d)=Symbol(:acc_,d)
+    Iv(d)=Symbol(:i_,d);  Pv(d)=Symbol(:p_,d)
     Xv(d)=Symbol(:x_,d);  SUF(d)=Symbol(:suf_,d); SP(d)=Symbol(:sp_,d)
     UM(d)=Symbol(:U_, S[d])  # transposed factor matrix at loop position d, defined in quote
-    IDiff(d)=Symbol(:idiff_,d) # tracks whether i_d == i_{d+1}, hoisted to level d to reduce branching in innermost loop
     col_assign_loop(lhs, rhs) = :(for col in 1:$R; $lhs = $rhs; end)
 
     pre_exprs  = [Any[] for _ in 1:N]
     post_exprs = [Any[] for _ in 1:N]
-
-    # Add pre-expressions to hoist checking whether indices in cell are equal outside of innermost loop.
-    # Note that for the case when mode == 1 and last_mode_cell >= 2,
-    # we peel the i_1 == i_2 iteration of the innermost loop, so the condition for j == 2 is always true.
-    for d in max(mode, 2)+1:last_mode_cell
-        push!(pre_exprs[d-1], :($(IDiff(d)) = $(Iv(d)) != $(Iv(d-1))))
-    end
     
-    # Add pre- and post-expressions for each level
     for d in 1:N
         # Load row i_d of matrix U[S[d]] into x_d (pre)
         d in x_needed && push!(pre_exprs[d],
             col_assign_loop(:($(Xv(d))[col]), :($(UM(d))[col, $(Iv(d))])))
 
         # Compute suffix product x_d * ... * x_N (pre) if it will be used
-        if d > mode
+        if d > p_k
             push!(pre_exprs[d], col_assign_loop(:($(SUF(d))[col]),
                 d == N ? :($(Xv(d))[col]) : :($(Xv(d))[col] * $(SUF(d+1))[col])))
         end
 
-        # Compute coefficient p_d, the multiplicity of i_d among i_j for j in d:last_mode_cell (pre)
-        if d >= max(mode, 2) && d <= last_mode_cell
+        # Compute coefficient p_d, the multiplicity of i_d among i_j for j in d:last_mode_cell (pre).
+        if d >= max(p_k, 2) && d <= last_mode_cell
             push!(pre_exprs[d], d == last_mode_cell ? :($(Pv(d)) = 1) :
                 :($(Pv(d)) = ifelse($(Iv(d)) == $(Iv(d+1)), $(Pv(d+1)) + 1, 1)))
         end
 
-        # For level d = 2, compute i_1 loop-invariant product sp_D = p_D * prod_{k=2...N, k != D} x_k,
+        # For level d = 2, compute i_1 loop invariant product sp_D = p_D * prod_{k=2...N, k != D} x_k,
         # i.e., the leave-one-out-product excluding x_1, but including the coefficient p_D,
-        # for D in {2,..,last_mode_cell} if D >= mode (pre).
+        # for D in {2,..,last_mode_cell} if D >= p_k (pre).
         # Also compute prefix product x_2 * ... * x_{last_mode_cell - 1} (pre).
-        # For d >= mode + 1, i_d == i_{d-1}, we assign zeros to sp_d. This prevents us from having to 
-        # do branching in the innermost loop, at a minimal cost of added computation from adding zeros.
         if d == 2
             need_pref && push!(pre_exprs[2], :(fill!(pref, one($TU))))
             for D in 2:last_mode_cell
-                if D >= mode
+                if D >= p_k
                     fac = Any[Pv(D)]
                     D > 2 && push!(fac, :(pref[col]))
                     D < N && push!(fac, :($(SUF(D+1))[col]))
                     prod_ex = length(fac) == 1 ? only(fac) : Expr(:call, :*, fac...)
-                    rhs = D in max(mode,2)+1:last_mode_cell ? :(ifelse($(IDiff(D)), $prod_ex, zero($TU))) : prod_ex
-                    push!(pre_exprs[2], col_assign_loop(:($(SP(D))[col]), rhs))
-                    # push!(pre_exprs[2], col_assign_loop(:($(SP(D))[col]),
-                    #     length(fac) == 1 ? only(fac) : Expr(:call, :*, fac...)))
+                    push!(pre_exprs[2], col_assign_loop(:($(SP(D))[col]), prod_ex))
                 end
                 D < last_mode_cell && push!(pre_exprs[2],
                     col_assign_loop(:(pref[col]), :(pref[col] * $(Xv(D))[col])))
             end
         end
-
-        # Zero (pre) and flush (post) accumulators
-        if d in acc_modes
-            # !(peel && d == 2) && push!(pre_exprs[d], :(fill!($(Av(d)), zero($TU)))) # If peel && d == 2 we directly overwrite acc_2
-            # The fill in the above line causes major slowdowns for odd R, the below is better.
-            !(peel && d == 2) && push!(pre_exprs[d], :(for col in 1:$R
-                                    $(Av(d))[col] = zero($TU)
-                                end))    # If peel && d == 2 we directly overwrite acc_2
-            push!(post_exprs[d], :(for col in 1:$R
-                                    result[col, $(Iv(d))] += $(Av(d))[col]
-                                end))
-        end
     end
 
-    # Peel off first iteration of i_1 loop (i.e., i_1 = i_2) when mode == 1 and num_modes_cell >= 2 to reduce branching
-    # and coefficient computation logic (pre).
-    if peel
-        push!(pre_exprs[2], :(yw = multinomial_coefs[vec_idx] * y_vals[vec_idx]))
-        push!(pre_exprs[2], :(tt = (p_2 + 1) * yw))
-        push!(pre_exprs[2], col_assign_loop(:(acc_2[col]), :(tt * suf_2[col])))
-        if last_mode_cell >= 3
-            push!(pre_exprs[2], col_assign_loop(:(yx1[col]), :(yw * x_2[col])))
-            for D in 3:last_mode_cell
-                push!(pre_exprs[2], Expr(:if, :($(Iv(D)) != $(Iv(D-1))),
-                    col_assign_loop(:($(Av(D))[col]),
-                        :(muladd(yx1[col], $(SP(D))[col], $(Av(D))[col])))))
-            end
+    # Zero accumulator at beginning of i_2 loop, multiply in SP_D and add to result matrix
+    # at end of i_2 loop for each mode in cell (except mode 1, if in cell)
+    !isempty(acc_modes) && push!(pre_exprs[2], :(for col in 1:$R
+        acc[col] = zero($TU)
+    end))
+    for D in max(p_k, 2) : last_mode_cell
+        if D == max(p_k, 2)
+            # Don't need to check indices for this case since either p_k >= 2,
+            # in which case D is first mode in cell, or p_k == 1,
+            # in which case mode 1's contribution is already handled in p_k == 1 conditional in body
+            push!(post_exprs[2], col_assign_loop(:(result[col, $(Iv(D))]),
+                    :(muladd(acc[col], $(SP(D))[col], result[col, $(Iv(D))]))))
+        else
+            push!(post_exprs[2], Expr(:if, :($(Iv(D)) != $(Iv(D-1))),
+                    col_assign_loop(:(result[col, $(Iv(D))]),
+                        :(muladd(acc[col], $(SP(D))[col], result[col, $(Iv(D))])))))
         end
-        push!(pre_exprs[2], :(vec_idx += 1))
     end
 
     chain(exprs) = Expr(:->, :d, Expr(:block, foldr((k, rest) -> isempty(exprs[k]) ? rest :
@@ -652,50 +627,35 @@ end
     # Expressions for allocations
     alloc = Expr(:block)
     for d in x_needed;  push!(alloc.args, :($(Xv(d))  = zeros(MVector{$R, $TU}))) end
-    for d in mode+1:N;  push!(alloc.args, :($(SUF(d)) = zeros(MVector{$R, $TU}))) end
-    for D in acc_modes; push!(alloc.args, :($(Av(D))  = zeros(MVector{$R, $TU}))) end
+    for d in p_k+1:N;  push!(alloc.args, :($(SUF(d)) = zeros(MVector{$R, $TU}))) end
     for D in acc_modes; push!(alloc.args, :($(SP(D))  = zeros(MVector{$R, $TU}))) end
     need_pref           && push!(alloc.args, :(pref = zeros(MVector{$R, $TU})))
-    !isempty(acc_modes) && push!(alloc.args, :(yx1  = zeros(MVector{$R, $TU})))
-
-    # Expressions for loop body
-    yx1_def = isempty(acc_modes)  ? :nothing :
-              :(for col in 1:$R
-                    yx1[col] = yw * Ufirst[col, i_1]
-                end)
+    !isempty(acc_modes) && push!(alloc.args, :(acc = zeros(MVector{$R, $TU})))
 
     quote
         Sv = $(S)
-        #@nexprs $K k -> (U_k = permutedims(Us[k])) - permutedims in calling function instead
         @nexprs $K k -> (U_k = Us_T[k])
         Ufirst = $(Symbol(:U_, S[1]))
         $alloc
         y_vals = y.vals
         vec_idx = vec_idx_start
         @inbounds @nloops(
-            $N, 
-            i, 
-            k -> (k == $N ? iN_lo :
-                    k == 1 ? $(peel ? :(i_2 + 1) : (S[1] == S[2] ? :(i_2) : 1)) :
-                    Sv[k] == Sv[k+1] ? i_{k+1} : 1) :
-                    (k == $N ? iN_hi : size(Us_T[Sv[k]], 2)),
-            $pre, 
-            $post, 
+            $N,
+            i,
+            k -> (k == $N ? iN_lo : Sv[k] == Sv[k+1] ? i_{k+1} : 1):(k == $N ? iN_hi : size(Us_T[Sv[k]], 2)),
+            $pre,
+            $post,
             begin   # Body expr
                 yw = multinomial_coefs[vec_idx] * y_vals[vec_idx]
-                $yx1_def
-                @nexprs $num_modes_cell j -> begin
-                    # if (j == 1 ? true : i_{j+$mode-1} != i_{j+$mode-2})
-                    if j > $(2 - mode)
-                        for col in 1:$R
-                            acc_{j+$mode-1}[col] = muladd(yx1[col], sp_{j+$mode-1}[col], acc_{j+$mode-1}[col])
-                        end
-                    else
-                        for col in 1:$R
-                            result[col, i_1] = muladd(yw, suf_2[col], result[col, i_1])
-                        end
+                if $p_k == 1
+                    for col in 1:$R
+                        result[col, i_1] = muladd(yw, suf_2[col], result[col, i_1])
                     end
-                    # end
+                end
+                if $p_k > 1 || $n_k > 1
+                    for col in 1:$R
+                        acc[col] = muladd(yw, Ufirst[col, i_1], acc[col])
+                    end
                 end
                 vec_idx += 1
             end
