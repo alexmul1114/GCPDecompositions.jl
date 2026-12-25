@@ -211,13 +211,6 @@ function symgcp_nonsym_mttkrp_grad!(
     copy!(buffers.Y, convertCPD(M); buffers=buffers.M_array_buffers)
     buffers.Y .= missing_or_deriv.(X, buffers.Y)
 
-    # Weights gradient
-    mul!(
-        GU_λ[K+1], 
-        GCPDecompositions.TensorKernels.khatrirao!(buffers.weight_kr_buffer, [M.U[k] for k in reverse(M.S)]...)', 
-        vec(buffers.Y)
-    )
-
 	# Factor matrix gradients
     for cell in 1:K
         if sym_data
@@ -229,7 +222,6 @@ function symgcp_nonsym_mttkrp_grad!(
                 buffers.mttkrp_buffers[buffer_mode]
             )
 			rmul!(GU_λ[cell], count(M.S .== cell))
-	        rmul!(GU_λ[cell], Diagonal(M.λ))
         else
             for (index, mode) in enumerate(findall(M.S .== cell))
                 if index == 1  # Overwrite
@@ -248,8 +240,15 @@ function symgcp_nonsym_mttkrp_grad!(
                     GU_λ[cell] .= GU_λ[cell] + added_factor
                 end
             end
-			rmul!(GU_λ[cell], Diagonal(M.λ))
         end       
+    end
+
+    # Weights gradient
+    GU_λ[K+1] .= vec(sum(M.U[1] .* GU_λ[1]; dims=1)) ./ count(==(1), M.S)
+
+    # Multiply by λ, add regularization term
+    for cell in 1:K
+        rmul!(GU_λ[cell], Diagonal(M.λ))
         GU_λ[cell] .+= mapslices(x -> 4γ * (norm(x)^2 - 1) * x, M.U[cell]; dims=1)
     end
 
@@ -270,17 +269,24 @@ function symgcp_symmetric_grad!(
 	fill_reduced_Y_vec!(buffers.Y.vals, X, M, loss, Val(N), Val(ncomps(M)))
 
 	# Weights gradient
-	fill!(GU_λ[K+1], zero(TM))
-    columnwise_ttv_all_modes!(GU_λ[K+1], buffers.Y, M.U, multinomial_coefs, Val(M.S), Val(N), Val(ncomps(M)))
+	# fill!(GU_λ[K+1], zero(TM))
+    # columnwise_ttv_all_modes!(GU_λ[K+1], buffers.Y, M.U, multinomial_coefs, Val(M.S), Val(N), Val(ncomps(M)))
 
 	# Factor matrix gradients
 	for cell in 1:K
 		GU_T = zeros(TM, size(GU_λ[cell], 2), size(GU_λ[cell], 1))
 	    columnwise_ttv_all_modes_except_one!(GU_T, buffers.Y, M.U, multinomial_coefs, Val(M.S), Val(cell), Val(N), Val(ncomps(M)))
 	    GU_λ[cell] .= permutedims(GU_T)
-	    rmul!(GU_λ[cell], Diagonal(M.λ))
-        GU_λ[cell] .+= mapslices(x -> 4γ * (norm(x)^2 - 1) * x, M.U[cell]; dims=1)
 	end
+
+    # Weights gradient
+    GU_λ[K+1] .= vec(sum(M.U[1] .* GU_λ[1]; dims=1)) ./ count(==(1), M.S)
+
+    # Multiply by λ, add regularization term
+    for cell in 1:K
+        rmul!(GU_λ[cell], Diagonal(M.λ))
+        GU_λ[cell] .+= mapslices(x -> 4γ * (norm(x)^2 - 1) * x, M.U[cell]; dims=1)
+    end
 	
     return GU_λ
 end
@@ -302,17 +308,24 @@ function symgcp_symmetric_grad_multithread!(
 	fill_reduced_Y_vec_multithreaded!(buffers.Y.vals, X, M, loss, iN_starts, vec_idx_starts, nthreads)
 
 	# Weights gradient
-	fill!(GU_λ[K+1], zero(TM))
-    columnwise_ttv_all_modes_multithread!(GU_λ[K+1], buffers.Y, M.U, multinomial_coefs, iN_starts, vec_idx_starts, nthreads, Val(M.S), Val(N), Val(ncomps(M)))
+	# fill!(GU_λ[K+1], zero(TM))
+    # columnwise_ttv_all_modes_multithread!(GU_λ[K+1], buffers.Y, M.U, multinomial_coefs, iN_starts, vec_idx_starts, nthreads, Val(M.S), Val(N), Val(ncomps(M)))
     
 	# Factor matrix gradients
 	for cell in 1:K
 		GU_T = zeros(TM, size(GU_λ[cell], 2), size(GU_λ[cell], 1))
         columnwise_ttv_all_modes_except_one_multithread!(GU_T, buffers.Y, M.U, multinomial_coefs, iN_starts, vec_idx_starts, nthreads, Val(M.S), Val(cell), Val(N), Val(ncomps(M)))
 	    GU_λ[cell] .= permutedims(GU_T)
-	    rmul!(GU_λ[cell], Diagonal(M.λ))
-        GU_λ[cell] .+= mapslices(x -> 4γ * (norm(x)^2 - 1) * x, M.U[cell]; dims=1)
 	end
+
+    # Weights gradient
+    GU_λ[K+1] .= vec(sum(M.U[1] .* GU_λ[1]; dims=1)) ./ count(==(1), M.S)
+
+    # Multiply by λ, add regularization term
+    for cell in 1:K
+        rmul!(GU_λ[cell], Diagonal(M.λ))
+        GU_λ[cell] .+= mapslices(x -> 4γ * (norm(x)^2 - 1) * x, M.U[cell]; dims=1)
+    end
 
     return GU_λ
 end
@@ -338,10 +351,6 @@ function symgcp_nonsym_ttv_grad!(
 	# Fill full derivative tensor (vectorized)
 	fill_reduced_Y_vec!(buffers.Y.vals, X, M_nonsym, loss, Val(N), Val(R))
 
-	# Weights gradient
-	fill!(GU_λ[K+1], zero(TM))
-    columnwise_ttv_all_modes!(GU_λ[K+1], buffers.Y, M_nonsym.U, buffers.coefs, Val(S_nonsym), Val(N), Val(R))
-
 	# Factor matrix gradients
 	for cell in 1:K
 		fill!(GU_λ[cell], zero(TM))
@@ -355,13 +364,20 @@ function symgcp_nonsym_ttv_grad!(
 	    columnwise_ttv_all_modes_except_one!(GU_T, buffers.Y, M_nonsym.U, buffers.coefs, Val(S_nonsym), Val(n), Val(N), Val(R))
 		GU_λ[cell] .+= permutedims(GU_T)
 	end
-	for cell in 1:K
-		if sym_data
+    if sym_data
+	    for cell in 1:K
 			rmul!(GU_λ[cell], count(==(cell), M.S))
-		end
-	    rmul!(GU_λ[cell], Diagonal(M.λ))
-        GU_λ[cell] .+= mapslices(x -> 4γ * (norm(x)^2 - 1) * x, M.U[cell]; dims=1)
+        end
 	end
+
+    # Weights gradient
+    GU_λ[K+1] .= vec(sum(M.U[1] .* GU_λ[1]; dims=1)) ./ count(==(1), M.S)
+
+    # Multiply by λ, add regularization term
+    for cell in 1:K
+        rmul!(GU_λ[cell], Diagonal(M.λ))
+        GU_λ[cell] .+= mapslices(x -> 4γ * (norm(x)^2 - 1) * x, M.U[cell]; dims=1)
+    end
 
     return GU_λ
 end
@@ -375,7 +391,6 @@ function create_symgcp_nonsym_grad_buffers(
         Y = similar(M.U[1], size(X)),
         M_array_buffers = GCPDecompositions.create_copy_buffers(convertCPD(M)),
         mttkrp_buffers = [GCPDecompositions.TensorKernels.create_mttkrp_buffer(X, tuple([M.U[k] for k in M.S]...), mode) for mode in 1:N],
-        weight_kr_buffer = similar(M.U[1], length(X), ncomps(M))
     )
 end
 

@@ -70,6 +70,42 @@
         @test isapprox(GU_sym[2], auto_grad_λ, rtol=1e-6)
 
     end
+
+    @testset "nonuniform weights, N=$N, sz=$sz" for N in [3, 4], sz in [3, 10]
+        S = ntuple(_ -> 1, N)
+        λ = [0.5, 2.0, 3.0]
+        r = length(λ)
+        loss = LeastSquares()
+
+        X = Array(SymCPD(ones(r), (randn(sz, r),), S))
+        M = SymCPD(λ, (randn(sz, r),), S)
+
+        # Reference gradients from autodiff
+        function objective(Uλ_vec)
+            U = reshape(Uλ_vec[1:sz*r], (sz, r))
+            return norm(vec(X) - khatrirao(ntuple(_ -> U, N)...) * Uλ_vec[sz*r+1:end])^2
+        end
+        auto_grad = ForwardDiff.gradient(objective, vcat(vec(M.U[1]), M.λ))
+        auto_grad_U = reshape(auto_grad[1:sz*r], (sz, r))
+        auto_grad_λ = auto_grad[sz*r+1:end]
+
+        function test_grad(grad!)
+            GU = (fill(NaN, sz, r), fill(NaN, r))
+            grad!(GU)
+            @test isapprox(GU[1], auto_grad_U, rtol=1e-6)
+            @test isapprox(GU[2], auto_grad_λ, rtol=1e-6)
+        end
+
+        X_nonsym = GCPDecompositions.SymArray(X, ntuple(identity, N))
+        for sym_data in [true, false]
+            test_grad(GU -> GCPLosses.symgcp_nonsym_mttkrp_grad!(GU, M, X, loss, 0; sym_data))
+            test_grad(GU -> GCPLosses.symgcp_nonsym_ttv_grad!(GU, M, X_nonsym, loss, 0; sym_data))
+        end
+
+        X_sym = GCPDecompositions.SymArray(X, S)
+        multinomial_coefs = TensorKernels.collect_multinomial_coefficients(S, (sz,), Val(N))
+        test_grad(GU -> GCPLosses.symgcp_symmetric_grad!(GU, M, X_sym, loss, multinomial_coefs, 0))
+    end
 end
 
 @testitem "gradients-partialsym" begin
@@ -220,6 +256,46 @@ end
         @test isapprox(GU_sym[2], auto_grad_U2, rtol=1e-6)
         @test isapprox(GU_sym[3], auto_grad_λ, rtol=1e-6)
     end
+
+    @testset "nonuniform weights, S=$S" for S in [(1, 1, 2), (1, 2, 2), (1, 1, 2, 2)]
+        N = length(S)
+        sz1, sz2 = 6, 4
+        λ = [0.5, 2.0, 3.0]
+        r = length(λ)
+        loss = LeastSquares()
+
+        X = Array(SymCPD(ones(r), (randn(sz1, r), randn(sz2, r)), S))
+        M = SymCPD(λ, (randn(sz1, r), randn(sz2, r)), S)
+
+        # Reference gradients from autodiff
+        function objective(Uλ_vec)
+            U1 = reshape(Uλ_vec[1:sz1*r], (sz1, r))
+            U2 = reshape(Uλ_vec[sz1*r+1:(sz1+sz2)*r], (sz2, r))
+            return norm(vec(X) - khatrirao([(U1, U2)[k] for k in reverse(S)]...) * Uλ_vec[(sz1+sz2)*r+1:end])^2
+        end
+        auto_grad = ForwardDiff.gradient(objective, vcat(vec(M.U[1]), vec(M.U[2]), M.λ))
+        auto_grad_U1 = reshape(auto_grad[1:sz1*r], (sz1, r))
+        auto_grad_U2 = reshape(auto_grad[sz1*r+1:(sz1+sz2)*r], (sz2, r))
+        auto_grad_λ = auto_grad[(sz1+sz2)*r+1:end]
+
+        function test_grad(grad!)
+            GU = (fill(NaN, sz1, r), fill(NaN, sz2, r), fill(NaN, r))
+            grad!(GU)
+            @test isapprox(GU[1], auto_grad_U1, rtol=1e-6)
+            @test isapprox(GU[2], auto_grad_U2, rtol=1e-6)
+            @test isapprox(GU[3], auto_grad_λ, rtol=1e-6)
+        end
+
+        X_nonsym = GCPDecompositions.SymArray(X, ntuple(identity, N))
+        for sym_data in [true, false]
+            test_grad(GU -> GCPLosses.symgcp_nonsym_mttkrp_grad!(GU, M, X, loss, 0; sym_data))
+            test_grad(GU -> GCPLosses.symgcp_nonsym_ttv_grad!(GU, M, X_nonsym, loss, 0; sym_data))
+        end
+
+        X_sym = GCPDecompositions.SymArray(X, S)
+        multinomial_coefs = TensorKernels.collect_multinomial_coefficients(S, (sz1, sz2), Val(N))
+        test_grad(GU -> GCPLosses.symgcp_symmetric_grad!(GU, M, X_sym, loss, multinomial_coefs, 0))
+    end
 end
 
 @testitem "gradients-multithreaded" begin
@@ -289,6 +365,38 @@ end
 
         # Compute gradients with different methods
         GCPLosses.symgcp_symmetric_grad_multithread!(GU_sym, M_init, GCPDecompositions.SymArray(X, S), loss, multinomial_coefs, 0, nthreads, iN_starts, vec_idx_starts)
+
+        @test isapprox(GU_sym[1], auto_grad_U1, rtol=1e-6)
+        @test isapprox(GU_sym[2], auto_grad_U2, rtol=1e-6)
+        @test isapprox(GU_sym[3], auto_grad_λ, rtol=1e-6)
+    end
+
+    @testset "nonuniform weights, S=$S, nthreads=$nthreads" for S in [(1, 1, 2), (1, 2, 2), (1, 1, 2, 2)], nthreads in 1:4
+        N = length(S)
+        sz1, sz2 = 6, 4
+        λ = [0.5, 2.0, 3.0]
+        r = length(λ)
+        loss = LeastSquares()
+
+        X = Array(SymCPD(ones(r), (randn(sz1, r), randn(sz2, r)), S))
+        M = SymCPD(λ, (randn(sz1, r), randn(sz2, r)), S)
+
+        # Reference gradients from autodiff
+        function objective(Uλ_vec)
+            U1 = reshape(Uλ_vec[1:sz1*r], (sz1, r))
+            U2 = reshape(Uλ_vec[sz1*r+1:(sz1+sz2)*r], (sz2, r))
+            return norm(vec(X) - khatrirao([(U1, U2)[k] for k in reverse(S)]...) * Uλ_vec[(sz1+sz2)*r+1:end])^2
+        end
+        auto_grad = ForwardDiff.gradient(objective, vcat(vec(M.U[1]), vec(M.U[2]), M.λ))
+        auto_grad_U1 = reshape(auto_grad[1:sz1*r], (sz1, r))
+        auto_grad_U2 = reshape(auto_grad[sz1*r+1:(sz1+sz2)*r], (sz2, r))
+        auto_grad_λ = auto_grad[(sz1+sz2)*r+1:end]
+
+        X_sym = GCPDecompositions.SymArray(X, S)
+        multinomial_coefs = TensorKernels.collect_multinomial_coefficients(S, (sz1, sz2), Val(N))
+        iN_starts, vec_idx_starts = TensorKernels.ttv_threading_plan(S, (sz1, sz2), nthreads, Val(N))
+        GU_sym = (fill(NaN, sz1, r), fill(NaN, sz2, r), fill(NaN, r))
+        GCPLosses.symgcp_symmetric_grad_multithread!(GU_sym, M, X_sym, loss, multinomial_coefs, 0, nthreads, iN_starts, vec_idx_starts)
 
         @test isapprox(GU_sym[1], auto_grad_U1, rtol=1e-6)
         @test isapprox(GU_sym[2], auto_grad_U2, rtol=1e-6)
