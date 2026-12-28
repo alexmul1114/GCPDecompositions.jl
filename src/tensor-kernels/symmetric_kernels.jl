@@ -95,7 +95,7 @@ Computes and saves partial products at every loop level from 2 through N.
             begin
                 x = X_vals[vec_idx]
                 m = zero(T)
-                for col in 1:$R
+                @simd for col in 1:$R
                     m = muladd(mode1_factors[col, i_1], partial_prod_2[col], m)
                 end
                 Y_vec[vec_idx] = ismissing(x) ? zero(nonmissingtype(eltype(X))) : GCPDecompositions.GCPLosses.deriv(loss, x, m)
@@ -171,7 +171,7 @@ Compute the TTV in all modes (i.e., the weights gradient) given the symmetric
             $post,
             begin
                 tensor_term = multinomial_coefs[vec_idx] * y_vals[vec_idx]
-                for col in 1:$R
+                @simd for col in 1:$R
                     acc[col] = muladd(tensor_term, Ufirst[col, i_1], acc[col])  # Note the product of terms from modes 2-N is factored out into post-expr for i_2
                 end
                 vec_idx += 1
@@ -308,16 +308,16 @@ Note this function adds to result, so calling function should zero it first.
             i, 
             k -> (k == $N ? 1 : Sv[k] == Sv[k+1] ? i_{k+1} : 1):size(Us[Sv[k]], 1),
             $pre, 
-            $post, 
+            $post,
             begin   # Body expr
                 yw = multinomial_coefs[vec_idx] * y_vals[vec_idx]
                 if $p_k == 1
-                    for col in 1:$R
+                    @simd for col in 1:$R
                         result[col, i_1] = muladd(yw, suf_2[col], result[col, i_1])
                     end
                 end
                 if $p_k > 1 || $n_k > 1
-                    for col in 1:$R
+                    @simd for col in 1:$R
                         acc[col] = muladd(yw, Ufirst[col, i_1], acc[col])
                     end
                 end
@@ -433,7 +433,7 @@ end
             begin
                 x = X_vals[vec_idx]
                 m = zero(T)
-                for col in 1:$R
+                @simd for col in 1:$R
                     m = muladd(mode1_factors[col, i_1], partial_prod_2[col], m)
                 end
                 partial_Y_vec[vec_idx] = ismissing(x) ? zero(nonmissingtype(eltype(X))) : GCPDecompositions.GCPLosses.deriv(loss, x, m)
@@ -526,7 +526,7 @@ end
             $post,
             begin
                 tensor_term = multinomial_coefs[vec_idx] * y_vals[vec_idx]
-                for col in 1:$R
+                @simd for col in 1:$R
                     acc[col] = muladd(tensor_term, Ufirst[col, i_1], acc[col])  # Note the product of terms from modes 2-N is factored out into post-expr for i_2
                 end
                 vec_idx += 1
@@ -680,12 +680,12 @@ end
             begin   # Body expr
                 yw = multinomial_coefs[vec_idx] * y_vals[vec_idx]
                 if $p_k == 1
-                    for col in 1:$R
+                    @simd for col in 1:$R
                         result[col, i_1] = muladd(yw, suf_2[col], result[col, i_1])
                     end
                 end
                 if $p_k > 1 || $n_k > 1
-                    for col in 1:$R
+                    @simd for col in 1:$R
                         acc[col] = muladd(yw, Ufirst[col, i_1], acc[col])
                     end
                 end
