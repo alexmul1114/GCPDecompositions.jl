@@ -374,49 +374,68 @@ function fill_reduced_Y_vec_multithreaded!(
 ) where {TX,N,K}
     _check_sym_data(X, M)
 
-    nchunks = min(num_threads, length(iN_starts)) 
-    
+    nchunks = min(num_threads, length(iN_starts))
+    mode1_factors = permutedims(M.U[M.S[1]])  # Share transpose across threads
+
     Threads.@threads for t in 1:nchunks
         lo = iN_starts[t]
         hi = t == nchunks ? size(M.U[M.S[N]], 1) : iN_starts[t+1] - 1
         v0 = vec_idx_starts[t]
-        _fill_reduced_Y_vec_multithreaded_chunk!(Y_vec, X, M, loss, lo, hi, v0, Val(N), Val(ncomps(M)))
+        _fill_reduced_Y_vec_multithreaded_chunk!(Y_vec, X, M, mode1_factors, loss, lo, hi, v0, Val(N), Val(ncomps(M)))
     end
 
     return Y_vec
 end
 
+# Fill the chunk of the reduced derivative tensor with outer loop indices iN_lo:iN_hi.
+# mode1_factors should be transposed (R x n)
 @generated function _fill_reduced_Y_vec_multithreaded_chunk!(
     partial_Y_vec::AbstractVector,
     X::SymArray{TX,N,K}, M::SymCPD,
+    mode1_factors::AbstractMatrix,
     loss,
     iN_lo::Int, iN_hi::Int, vec_idx_start::Int,
     ::Val{N}, ::Val{R}
 ) where {TX,N,K,R}
-    set_partial_m = map(1:R) do j
-        terms = [:(M.U[M.S[$k]][$(Symbol("i_$(k)")), $j]) for k in 2:N]
-        :(partial_prod[$j] = M.λ[$j] * *( $(terms...) ))
+    # Define functions for different symbols in expressions
+    Iv(d) = Symbol(:i_, d); Partial_Prod(d) = Symbol(:partial_prod_, d)
+
+    pre_exprs = [Any[] for _ in 1:N]
+
+    # Add pre-expression at each level for partial products. Include the weights
+    # in partial_prod_N so partial_prod_2 contains λ .* U_2 .* ... .* U_N.
+    for d in 2:N
+        factor = :(M.U[M.S[$d]][$(Iv(d)), col])
+        push!(pre_exprs[d], :(for col in 1:$R
+            $(Partial_Prod(d))[col] = $(d == N ? :(M.λ[col] * $factor) :
+                              :($factor * $(Partial_Prod(d+1))[col]))
+        end))
     end
-    pre_body = Expr(:block, set_partial_m...)
+
+    chain(exprs) = Expr(:->, :d, Expr(:block, foldr((k, rest) -> isempty(exprs[k]) ? rest :
+                 Expr(:if, :(d == $k), Expr(:block, exprs[k]...), rest),
+                 1:N; init = :nothing)))
+    pre = chain(pre_exprs)
+
+    alloc = Expr(:block, (:($(Partial_Prod(d)) = zeros(MVector{$R, T})) for d in 2:N)...)
 
     quote
         S = M.S
         T = eltype(M.U[1])
-        partial_prod = zeros(MVector{$R, T})
-        mode1_factors = M.U[S[1]]
+        $alloc
         X_vals = X.vals
         vec_idx = vec_idx_start
         @inbounds @nloops(
             $N,
             i,
             k -> (k == $N ? iN_lo : S[k] == S[k+1] ? i_{k+1} : 1):(k == $N ? iN_hi : size(M.U[S[k]], 1)),
-            d -> d == 2 ? $pre_body : nothing,
+            $pre,
             begin
                 x = X_vals[vec_idx]
                 m = zero(T)
                 for col in 1:$R
-                    m = muladd(mode1_factors[i_1, col], partial_prod[col], m)
-                end 
+                    m = muladd(mode1_factors[col, i_1], partial_prod_2[col], m)
+                end
                 partial_Y_vec[vec_idx] = ismissing(x) ? zero(nonmissingtype(eltype(X))) : GCPDecompositions.GCPLosses.deriv(loss, x, m)
                 vec_idx += 1
             end
