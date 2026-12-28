@@ -382,6 +382,63 @@ function symgcp_nonsym_ttv_grad!(
     return GU_λ
 end
 
+# Computes the SymGCP gradient without exploiting symmetry, but using the same scalar-loop
+# TTV kernels as symgcp_symmetric_grad!, multithreaded version
+function symgcp_nonsym_ttv_grad_multithread!(
+    GU_λ::NTuple{V, AbstractArray},
+    M::SymCPD{TM,N,K},
+    X::SymArray{TX,N,L},
+    loss,
+    γ,
+    nthreads,
+    iN_starts,
+    vec_idx_starts;
+    sym_data=false,
+    buffers = create_symgcp_nonsym_ttv_grad_buffers(X, M),
+) where {V,TM,TX,N,K,L}
+
+    R = ncomps(M)
+    S_nonsym = ntuple(identity, Val(N))  # S_nonsym = (1,2,...,N)
+    M_nonsym = SymCPD(M.λ, ntuple(n -> M.U[M.S[n]], Val(N)), S_nonsym)
+
+    # Fill full derivative tensor (vectorized)
+    fill_reduced_Y_vec_multithreaded!(buffers.Y.vals, X, M_nonsym, loss, iN_starts, vec_idx_starts, nthreads)
+
+    # Factor matrix gradients
+    for cell in 1:K
+        fill!(GU_λ[cell], zero(TM))
+    end
+    for n in 1:N
+        cell = M.S[n]
+        if sym_data && n != findfirst(==(cell), M.S)
+            continue
+        end
+        GU_T = zeros(TM, R, size(X, n))
+        columnwise_ttv_all_modes_except_one_multithread!(
+            GU_T, buffers.Y, M_nonsym.U, buffers.coefs, 
+            iN_starts, vec_idx_starts, nthreads, 
+            Val(S_nonsym), Val(n), Val(N), Val(R)
+        )
+        GU_λ[cell] .+= permutedims(GU_T)
+    end
+    if sym_data
+        for cell in 1:K
+            rmul!(GU_λ[cell], count(==(cell), M.S))
+        end
+    end
+
+    # Weights gradient
+    GU_λ[K+1] .= vec(sum(M.U[1] .* GU_λ[1]; dims=1)) ./ count(==(1), M.S)
+
+    # Multiply by λ, add regularization term
+    for cell in 1:K
+        rmul!(GU_λ[cell], Diagonal(M.λ))
+        GU_λ[cell] .+= mapslices(x -> 4γ * (norm(x)^2 - 1) * x, M.U[cell]; dims=1)
+    end
+
+    return GU_λ
+end
+
 function create_symgcp_nonsym_grad_buffers(
     X::AbstractArray{TX,N},
     M::SymCPD{TM,N,K}
